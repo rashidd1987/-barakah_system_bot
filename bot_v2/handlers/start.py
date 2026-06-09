@@ -1,0 +1,821 @@
+"""Хендлер /start и главное меню."""
+from aiogram import Router, F
+from aiogram.filters import Command, CommandStart, StateFilter
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import Message, CallbackQuery
+from sqlalchemy import desc, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from bot_v2.db.models import DiagResult, Participant
+from bot_v2.db.repositories import UserRepo
+from bot_v2.keyboards import (
+    BTN_CURATOR,
+    BTN_DIAG,
+    BTN_MUHASABA,
+    BTN_PAYMENT,
+    BTN_PROGRAM,
+    BTN_REMINDERS,
+    BTN_SITE,
+    BTN_HELP,
+    kb_bottom_menu,
+    kb_main_menu,
+    kb_onboarding_gender,
+    kb_onboarding_occupation,
+    kb_onboarding_source,
+    kb_onboard_step1,
+    kb_onboard_step2,
+    kb_onboard_step3,
+    kb_program_overview,
+    kb_start_diag,
+    kb_tariffs,
+)
+from bot_v2.config import Config
+from bot_v2.services.i18n import normalize_lang, t
+from bot_v2.services.program import TARIFFS
+
+router = Router(name="start")
+
+BOTTOM_TEXTS = {
+    "diag": {BTN_DIAG, t("ru", "bottom.diag")},
+    "program": {BTN_PROGRAM, t("ru", "bottom.program")},
+    "payment": {BTN_PAYMENT, t("ru", "bottom.payment")},
+    "reminders": {BTN_REMINDERS, t("ru", "bottom.reminders")},
+    "curator": {BTN_CURATOR, t("ru", "bottom.curator")},
+    "muhasaba": {BTN_MUHASABA, t("ru", "bottom.muhasaba")},
+    "site": {BTN_SITE, t("ru", "bottom.site")},
+    "jarwas": {t("ru", "bottom.jarwas")},
+    "help": {BTN_HELP, t("ru", "bottom.help")},
+}
+
+
+class OnboardingStates(StatesGroup):
+    fio = State()
+    gender = State()
+    age = State()
+    occupation = State()
+    source = State()
+
+
+@router.message(CommandStart())
+async def cmd_start(message: Message, session: AsyncSession, config: Config, state: FSMContext):
+    await state.clear()
+    user = message.from_user
+    repo = UserRepo(session)
+    db_user, created = await repo.get_or_create(
+        user_id=user.id,
+        name=user.full_name or user.first_name or "Участник",
+        username=user.username,
+        language_code=normalize_lang(user.language_code),
+    )
+
+    lang = db_user.language_code or normalize_lang(user.language_code)
+    participant = await _get_participant(session, db_user.id)
+
+    # Парсим deep link payload: /start quiz_a_22
+    payload = ""
+    parts = message.text.split() if message.text else []
+    if len(parts) > 1:
+        payload = parts[1]
+
+    # Пришёл с сайта после диагностики
+    if payload.startswith("quiz_"):
+        payload_parts = payload.split("_")
+
+        # Форматы:
+        #   новый: quiz_rashid_b_68  (имя + уровень + процент)
+        #   anon:  quiz_anon_b_68    (без имени)
+        #   старый: quiz_b_68        (обратная совместимость)
+        if len(payload_parts) >= 4:
+            site_name_raw = payload_parts[1]
+            site_level = payload_parts[2]
+            try:
+                site_pct = int(payload_parts[3])
+            except ValueError:
+                site_pct = None
+        else:
+            site_name_raw = ""
+            site_level = payload_parts[1] if len(payload_parts) > 1 else "a"
+            try:
+                site_pct = int(payload_parts[2]) if len(payload_parts) > 2 else None
+            except ValueError:
+                site_pct = None
+
+        # Имя из квиза — приоритет над именем Telegram
+        quiz_name = ""
+        if site_name_raw and site_name_raw != "anon":
+            quiz_name = site_name_raw.replace("_", " ").capitalize()
+        name_first = quiz_name or (db_user.name or "").split()[0]
+
+        # Если пришло имя с квиза — обновляем в БД
+        if quiz_name:
+            try:
+                await UserRepo(session).update(db_user.id, name=quiz_name)
+            except Exception:
+                pass
+
+        level_words = {"a": "Начало пути", "b": "Пробуждение", "c": "Рост", "d": "Глубина"}
+        level_label = level_words.get(site_level, "")
+
+        pct_text = f"*{site_pct}% потенциала*" if site_pct else "твой потенциал"
+        level_text = f" — уровень «{level_label}»" if level_label else ""
+
+        await message.answer(
+            t(lang, "menu.updated", version=config.version),
+            reply_markup=kb_bottom_menu(config.miniapp_url, lang, participant),
+            parse_mode=None,
+        )
+
+        from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+        greeting = (
+            f"🌿 Ас-саляму алейкум, *{name_first}*!\n\n"
+            f"Я — *Джарвас*, AI-наставник IQ Barakah.\n\n"
+            f"Ты только что прошёл диагностику на сайте.\n"
+            f"Я вижу твой результат — {pct_text}{level_text}.\n"
+            f"Это честная точка старта.\n\n"
+            f"Я обещал тебе подарок — и готов его отдать.\n\n"
+            f"Давай я задам несколько коротких вопросов — "
+            f"не тест и не экзамен, просто хочу понять глубже.\n"
+            f"А потом дам конкретную рекомендацию: с чего начать именно тебе. 🌱"
+        )
+        await message.answer(
+            greeting,
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="✅ Готов — задавай вопросы", callback_data="korablik_start")],
+                [InlineKeyboardButton(text="⏭ Сразу к программам", callback_data="show_tariffs")],
+            ])
+        )
+        return
+
+    await message.answer(
+        t(lang, "menu.updated", version=config.version),
+        reply_markup=kb_bottom_menu(config.miniapp_url, lang, participant),
+        parse_mode=None,
+    )
+
+    if not _profile_complete(db_user):
+        # Новый пользователь — запускаем тёплый 3-шаговый онбординг
+        await message.answer(
+            t(lang, "onboard.step1"),
+            reply_markup=kb_onboard_step1(lang),
+            parse_mode="HTML",
+        )
+        return
+
+    greeting = t(lang, "start.greeting", name=_md_escape(db_user.name))
+    await message.answer(
+        greeting,
+        parse_mode="Markdown",
+        reply_markup=kb_bottom_menu(config.miniapp_url, lang, participant),
+    )
+
+    latest_diag = await _latest_diag(session, db_user.id)
+    if latest_diag:
+        await _send_program_after_diag(message, lang, latest_diag)
+    else:
+        await _send_diag_prompt(message, config, lang)
+
+
+@router.callback_query(F.data == "onboard_ready")
+async def cb_onboard_ready(call: CallbackQuery, session: AsyncSession):
+    """Шаг 2 — объяснение ниятa."""
+    await call.answer()
+    user = await UserRepo(session).get(call.from_user.id)
+    lang = user.language_code if user else normalize_lang(call.from_user.language_code)
+    # Убираем кнопку у шага 1, шаг 2 — новое сообщение
+    try:
+        await call.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await call.message.answer(
+        t(lang, "onboard.step2"),
+        reply_markup=kb_onboard_step2(lang),
+        parse_mode="HTML",
+    )
+
+
+@router.callback_query(F.data == "onboard_audit")
+async def cb_onboard_audit(call: CallbackQuery, session: AsyncSession, config: Config):
+    """Шаг 3 — Корабль Бараката / миниапп."""
+    await call.answer()
+    user = await UserRepo(session).get(call.from_user.id)
+    lang = user.language_code if user else normalize_lang(call.from_user.language_code)
+    try:
+        await call.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await call.message.answer(
+        t(lang, "onboard.step3"),
+        reply_markup=kb_onboard_step3(config.miniapp_url, lang),
+        parse_mode="HTML",
+    )
+
+
+@router.callback_query(F.data == "onboard_to_fio")
+async def cb_onboard_to_fio(call: CallbackQuery, session: AsyncSession, state: FSMContext):
+    """Пропуск диагностики — сразу к регистрации (ФИО)."""
+    await call.answer()
+    user = await UserRepo(session).get(call.from_user.id)
+    lang = user.language_code if user else normalize_lang(call.from_user.language_code)
+    try:
+        await call.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await state.set_state(OnboardingStates.fio)
+    await call.message.answer(
+        t(lang, "onboard.to_fio"),
+        parse_mode="HTML",
+    )
+
+
+@router.callback_query(F.data == "back_main")
+async def cb_back_main(call: CallbackQuery, session: AsyncSession, config: Config):
+    await call.answer()
+    repo = UserRepo(session)
+    user = await repo.get(call.from_user.id)
+    lang = user.language_code if user else normalize_lang(call.from_user.language_code)
+    participant = await _get_participant(session, call.from_user.id)
+    await call.message.edit_reply_markup(
+        reply_markup=kb_main_menu(config.miniapp_url, config.ship_url, lang, participant)
+    )
+
+
+@router.message(OnboardingStates.fio)
+async def onboarding_fio(message: Message, state: FSMContext, session: AsyncSession):
+    lang = await _message_lang(session, message)
+    fio = (message.text or "").strip()
+    if len(fio.split()) < 2:
+        await message.answer(t(lang, "onboarding.fio_invalid"), parse_mode="Markdown")
+        return
+    await UserRepo(session).update(message.from_user.id, name=fio)
+    await state.set_state(OnboardingStates.gender)
+    await message.answer(t(lang, "onboarding.gender"), reply_markup=kb_onboarding_gender(lang))
+
+
+@router.message(OnboardingStates.gender)
+async def onboarding_gender(message: Message, state: FSMContext, session: AsyncSession):
+    lang = await _message_lang(session, message)
+    text = message.text or ""
+    if "👨" in text:
+        is_female = False
+    elif "👩" in text:
+        is_female = True
+    else:
+        await message.answer(t(lang, "onboarding.gender_invalid"), reply_markup=kb_onboarding_gender(lang))
+        return
+    await UserRepo(session).update(message.from_user.id, is_female=is_female)
+    await state.set_state(OnboardingStates.age)
+    await message.answer(t(lang, "onboarding.age"), parse_mode="Markdown")
+
+
+@router.message(OnboardingStates.age)
+async def onboarding_age(message: Message, state: FSMContext, session: AsyncSession):
+    lang = await _message_lang(session, message)
+    age = (message.text or "").strip()
+    if not age.isdigit() or not 8 <= int(age) <= 100:
+        await message.answer(t(lang, "onboarding.age_invalid"), parse_mode="Markdown")
+        return
+    await UserRepo(session).update(message.from_user.id, age=age)
+    await state.set_state(OnboardingStates.occupation)
+    await message.answer(t(lang, "onboarding.occupation"), reply_markup=kb_onboarding_occupation(lang))
+
+
+@router.message(OnboardingStates.occupation)
+async def onboarding_occupation(message: Message, state: FSMContext, session: AsyncSession):
+    lang = await _message_lang(session, message)
+    value = _occupation_key(message.text or "")
+    if not value:
+        await message.answer(t(lang, "onboarding.occupation_invalid"), reply_markup=kb_onboarding_occupation(lang))
+        return
+    await UserRepo(session).update(message.from_user.id, occupation=value)
+    await state.set_state(OnboardingStates.source)
+    await message.answer(t(lang, "onboarding.source"), reply_markup=kb_onboarding_source(lang))
+
+
+@router.message(OnboardingStates.source)
+async def onboarding_source(message: Message, state: FSMContext, session: AsyncSession, config: Config):
+    lang = await _message_lang(session, message)
+    source = _source_key(message.text or "")
+    if not source:
+        await message.answer(t(lang, "onboarding.source_invalid"), reply_markup=kb_onboarding_source(lang))
+        return
+    await UserRepo(session).update(message.from_user.id, source=source)
+    await state.clear()
+    participant = await _get_participant(session, message.from_user.id)
+    await message.answer(
+        t(lang, "onboarding.saved"),
+        reply_markup=kb_bottom_menu(config.miniapp_url, lang, participant),
+    )
+    # Приглашаем познакомиться с AI-наставником
+    from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+    await message.answer(
+        "🤖 *Познакомься с Джарвасом — твоим AI-наставником!*\n\n"
+        "Он поможет выбрать программу, ответит на вопросы и поддержит на пути. 🌿",
+        parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🤖 Поговорить с AI-наставником", callback_data="jarwas_start")],
+        ]),
+    )
+    await _send_diag_prompt(message, config, lang)
+
+
+@router.message(StateFilter("*"), F.text.in_(BOTTOM_TEXTS["payment"]))
+async def msg_payment(message: Message, state: FSMContext, session: AsyncSession):
+    await state.clear()
+    user = await UserRepo(session).get(message.from_user.id)
+    lang = user.language_code if user else normalize_lang(message.from_user.language_code)
+    await message.answer(t(lang, "tariffs.title"), parse_mode="Markdown", reply_markup=kb_tariffs(lang))
+
+
+@router.message(StateFilter("*"), F.text.in_(BOTTOM_TEXTS["diag"]))
+async def msg_diag_button(message: Message, state: FSMContext, session: AsyncSession):
+    await state.clear()
+    lang = await _message_lang(session, message)
+    await message.answer(t(lang, "diag.prompt"), reply_markup=kb_start_diag(lang))
+
+
+@router.message(StateFilter("*"), F.text.in_(BOTTOM_TEXTS["program"]))
+async def msg_program(message: Message, state: FSMContext, session: AsyncSession, config: Config):
+    """📖 Мой путь — прогресс и текущее состояние."""
+    await state.clear()
+    from bot_v2.db.repositories import ParticipantRepo, SettingsRepo
+    from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+    uid = message.from_user.id
+    user = await UserRepo(session).get(uid)
+    lang = user.language_code if user else normalize_lang(message.from_user.language_code)
+    participant = await _get_participant(session, uid)
+
+    # Стрик
+    streak_val = await SettingsRepo(session).get(f"streak:{uid}", "0")
+    try:
+        streak = int(streak_val)
+    except ValueError:
+        streak = 0
+
+    if not participant or not participant.is_active:
+        await message.answer(
+            "Ты ещё не начал программу.\n\n"
+            "Давай начнём — пройди диагностику и первый урок придёт бесплатно.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🔍 Пройти диагностику", callback_data="korablik_start")],
+                [InlineKeyboardButton(text="🎓 Посмотреть программы", callback_data="show_tariffs")],
+            ])
+        )
+        return
+
+    from bot_v2.services.program import LEVEL_NAMES, LEVEL_WEEKS
+    level_name = LEVEL_NAMES.get(participant.level, participant.level)
+    max_weeks = LEVEL_WEEKS.get(participant.level, 6)
+    streak_fire = f"🔥 {streak} дней подряд" if streak > 0 else "Начни вечерний разбор сегодня"
+
+    await message.answer(
+        f"📖 *Твой путь*\n\n"
+        f"📍 {level_name}\n"
+        f"📅 Неделя *{participant.week}* из {max_weeks}\n"
+        f"{streak_fire}\n\n"
+        f"━━━━━━━━━━━━━━━\n\n"
+        f"Что делать сегодня:\n"
+        f"🌅 Утро с намерением\n"
+        f"📚 Урок недели\n"
+        f"🌙 Вечерний разбор\n\n"
+        f"Нажми вечером чтобы подвести итог дня.",
+        parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🌙 Вечерний разбор", callback_data="start_evening")],
+            [InlineKeyboardButton(text="📚 Получить урок", callback_data="week_lesson")],
+        ])
+    )
+
+
+@router.message(StateFilter("*"), F.text.in_(BOTTOM_TEXTS["reminders"]))
+async def msg_reminders(message: Message, state: FSMContext, session: AsyncSession):
+    await state.clear()
+    lang = await _message_lang(session, message)
+    await message.answer(t(lang, "reminders.soon"))
+
+
+@router.message(StateFilter("*"), F.text.in_(BOTTOM_TEXTS["curator"]))
+async def msg_curator(message: Message, state: FSMContext, session: AsyncSession):
+    await state.clear()
+    lang = await _message_lang(session, message)
+    await message.answer(t(lang, "curator.contact", url="https://t.me/iqbarakah"))
+
+
+@router.message(StateFilter("*"), F.text.in_(BOTTOM_TEXTS["muhasaba"]))
+@router.callback_query(F.data == "start_evening")
+async def msg_muhasaba(update, state: FSMContext, session: AsyncSession):
+    from aiogram.types import ReplyKeyboardRemove
+    from bot_v2.handlers.muhasaba import INTRO, MUH_QUESTIONS, MuhasabaStates
+    if isinstance(update, Message):
+        await state.clear()
+        await state.set_state(MuhasabaStates.q1)
+        await state.update_data(answers=[])
+        await update.answer(
+            INTRO + MUH_QUESTIONS[0],
+            parse_mode="Markdown",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+    else:
+        await update.answer()
+        from bot_v2.handlers.muhasaba import cb_start_muhasaba
+        await cb_start_muhasaba(update, state)
+
+
+@router.message(StateFilter("*"), F.text.in_(BOTTOM_TEXTS["site"]))
+async def msg_site(message: Message, state: FSMContext, session: AsyncSession, config: Config):
+    await state.clear()
+    lang = await _message_lang(session, message)
+    await message.answer(t(lang, "site.open", url=config.site))
+
+
+@router.message(StateFilter("*"), F.text.in_(BOTTOM_TEXTS["jarwas"]))
+async def msg_jarwas(message: Message, state: FSMContext, session: AsyncSession, config: Config):
+    await state.clear()
+    from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+    lang = await _message_lang(session, message)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="😔 Я сорвался", callback_data="j_relapse")],
+        [InlineKeyboardButton(text="😴 Устал и нет сил", callback_data="j_tired")],
+        [InlineKeyboardButton(text="❓ Вопрос по программе", callback_data="jarwas_start")],
+        [InlineKeyboardButton(text="💬 Просто поговорить", callback_data="jarwas_start")],
+    ])
+    await message.answer(
+        "Ас-саляму алейкум.\nЯ здесь.\n\nЧто происходит?",
+        reply_markup=kb,
+    )
+
+
+@router.callback_query(F.data == "j_relapse")
+async def cb_j_relapse(call: CallbackQuery):
+    await call.answer()
+    from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+    await call.message.answer(
+        "Ты вернулся — это уже больше, чем у многих.\n\nСколько дней прошло?",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="1–2 дня", callback_data="rl_12"),
+             InlineKeyboardButton(text="3–7 дней", callback_data="rl_37")],
+            [InlineKeyboardButton(text="Больше недели", callback_data="rl_more")],
+        ])
+    )
+
+
+@router.callback_query(F.data == "rl_12")
+async def cb_rl_12(call: CallbackQuery):
+    await call.answer()
+    await call.message.answer(
+        "Это не срыв — это пауза.\n\n"
+        "Сделай одно действие прямо сейчас:\n"
+        "→ Открой вечерний разбор и ответь на три вопроса.\n\n"
+        "Не наверстывай всё. Один шаг — и ты снова в ритме.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🌙 Вечерний разбор", callback_data="start_evening")]
+        ])
+    )
+
+
+@router.callback_query(F.data == "rl_37")
+async def cb_rl_37(call: CallbackQuery):
+    await call.answer()
+    await call.message.answer(
+        "Неделя — это нормально.\n\n"
+        "Система не ломается от паузы — она ждёт.\n\n"
+        "Начнём не сначала, а оттуда где остановился.\n"
+        "Сделай вечерний разбор сегодня — и завтра утро станет якорем.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🌙 Вечерний разбор", callback_data="start_evening")]
+        ])
+    )
+
+
+@router.callback_query(F.data == "rl_more")
+async def cb_rl_more(call: CallbackQuery):
+    await call.answer()
+    await call.message.answer(
+        "Хорошо, что ты вернулся.\nНеважно сколько прошло — ты здесь.\n\n"
+        "Один вопрос: что чаще всего выбивало из ритма?",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="📱 Телефон", callback_data="miss_phone"),
+             InlineKeyboardButton(text="😤 Работа/стресс", callback_data="miss_work")],
+            [InlineKeyboardButton(text="🤷 Не знаю", callback_data="miss_dunno")],
+        ])
+    )
+
+
+@router.callback_query(F.data.in_({"miss_phone", "miss_work", "miss_dunno"}))
+async def cb_miss(call: CallbackQuery):
+    await call.answer()
+    tips = {
+        "miss_phone": "Телефон — главный конкурент системы.\n\nОдно правило: первые 15 минут после пробуждения — без телефона. Только намерение и одно действие.",
+        "miss_work":  "Стресс на работе — сигнал что система нужна именно тебе.\n\nОдно действие: один тихий момент для себя в середине дня.",
+        "miss_dunno": "Иногда мы сами не знаем почему срываемся.\n\nОдин вечерний разбор сегодня — и картина прояснится.",
+    }
+    await call.message.answer(
+        tips[call.data] + "\n\nНачнём с одного шага?",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🌙 Вечерний разбор", callback_data="start_evening")],
+        ])
+    )
+
+
+@router.callback_query(F.data == "j_tired")
+async def cb_j_tired(call: CallbackQuery):
+    await call.answer()
+    from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+    await call.message.answer(
+        "Слышу тебя.\n\nЧто сейчас больше всего забирает энергию?",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="😤 Работа / дела", callback_data="tired_work")],
+            [InlineKeyboardButton(text="👨‍👩‍👧 Семья", callback_data="tired_family")],
+            [InlineKeyboardButton(text="📱 Телефон / соцсети", callback_data="tired_phone")],
+            [InlineKeyboardButton(text="🤷 Не знаю", callback_data="tired_dunno")],
+        ])
+    )
+
+
+@router.callback_query(F.data.startswith("tired_"))
+async def cb_tired(call: CallbackQuery):
+    await call.answer()
+    tips = {
+        "tired_work":   "Работа забирает — значит нет восстановления.\n\nОдно действие: 5 минут тишины в середине дня — без телефона, без задач.",
+        "tired_family": "Семья + усталость = ты рядом, но не здесь.\n\nОдно действие: 10 минут с близкими без телефона. Просто рядом.",
+        "tired_phone":  "Телефон забирает энергию незаметно.\n\nОдно действие: убери телефон на час. Просто попробуй.",
+        "tired_dunno":  "Иногда тело устало от хаоса в голове, не от дел.\n\nОдно действие: вечерний разбор сегодня. Три вопроса — и станет яснее.",
+    }
+    await call.message.answer(
+        tips.get(call.data, "Слышу тебя. Один шаг — не план на неделю."),
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🌙 Вечерний разбор", callback_data="start_evening")],
+        ])
+    )
+
+
+@router.message(StateFilter("*"), F.text.in_(BOTTOM_TEXTS["help"]))
+async def msg_help_btn(message: Message, state: FSMContext, session: AsyncSession, config: Config):
+    """🙋 Нужна помощь."""
+    await state.clear()
+    from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+    await message.answer(
+        "Я здесь. Чем помочь?",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="❓ Вопрос по программе", callback_data="help_program")],
+            [InlineKeyboardButton(text="💸 Вопрос по оплате", callback_data="help_pay")],
+            [InlineKeyboardButton(text="🔧 Техническая проблема", callback_data="help_tech")],
+        ])
+    )
+
+
+@router.callback_query(F.data.in_({"help_program", "help_pay", "help_tech"}))
+async def cb_help_curator(call: CallbackQuery):
+    await call.answer()
+    await call.message.answer("Напиши куратору — ответим в течение часа:\n@iqbarakah")
+
+
+@router.callback_query(F.data == "help_rashid")
+async def cb_help_rashid(call: CallbackQuery):
+    await call.answer()
+    await call.message.answer("Напиши Рашиду лично:\n@rasid_iqbarakah")
+
+
+# ── Вечерний самоотчёт FSM теперь полностью в muhasaba.py ──────────────────
+
+
+@router.callback_query(F.data == "week_lesson")
+async def cb_week_lesson(call: CallbackQuery, session: AsyncSession, config: Config):
+    await call.answer()
+    from bot_v2.handlers.program import send_weekly_lesson
+    participant = await _get_participant(session, call.from_user.id)
+    if not participant or not participant.is_active:
+        await call.message.answer("Сначала нужно активировать программу. Нажми «Оплата».")
+        return
+    try:
+        await send_weekly_lesson(call.bot, call.from_user.id, participant, session, config)
+    except Exception:
+        await call.message.answer("Не удалось загрузить урок. Попробуй позже.")
+
+
+@router.message(Command("resetme"))
+async def cmd_resetme(message: Message, session: AsyncSession, state: FSMContext, config: Config):
+    """Полный сброс профиля для тестирования — только кураторам."""
+    if message.from_user.id not in config.curator_ids:
+        return
+    from bot_v2.db.models import User, WeekAck
+    from sqlalchemy import delete
+    uid = message.from_user.id
+    # Сбрасываем профиль (User.id = Telegram ID)
+    await session.execute(
+        update(User)
+        .where(User.id == uid)
+        .values(name=message.from_user.first_name or "Участник",
+                is_female=None, age=None, occupation=None, source=None)
+    )
+    # Удаляем participant (прогресс)
+    await session.execute(delete(Participant).where(Participant.user_id == uid))
+    # Удаляем диагностики
+    await session.execute(delete(DiagResult).where(DiagResult.user_id == uid))
+    # Удаляем подтверждения недель
+    await session.execute(delete(WeekAck).where(WeekAck.user_id == uid))
+    # Чистим settings через репозиторий (стрик, офер, follow-up)
+    from bot_v2.db.repositories import SettingsRepo
+    _repo = SettingsRepo(session)
+    for key in [f"streak:{uid}", f"korablik_offer:{uid}", f"followup_at:{uid}"]:
+        try:
+            await _repo.set(key, "")
+        except Exception:
+            pass
+    await session.commit()
+    await state.clear()
+    await message.answer(
+        "✅ Полный сброс выполнен:\n\n"
+        "• Профиль — сброшен\n"
+        "• Прогресс — удалён\n"
+        "• Диагностики — удалены\n"
+        "• Стрик — обнулён\n"
+        "• Мухасаба — очищена\n"
+        "• Follow-up и скидки — сброшены\n\n"
+        "Напиши /start — увидишь экран нового пользователя."
+    )
+
+
+def _profile_complete(user) -> bool:
+    return bool(user.name and user.is_female is not None and user.age and user.occupation and user.source)
+
+
+async def _get_participant(session: AsyncSession, user_id: int) -> Participant | None:
+    return await session.get(Participant, user_id)
+
+
+async def _latest_diag(session: AsyncSession, user_id: int) -> DiagResult | None:
+    result = await session.execute(
+        select(DiagResult)
+        .where(DiagResult.user_id == user_id)
+        .order_by(desc(DiagResult.created_at), desc(DiagResult.id))
+        .limit(1)
+    )
+    return result.scalar_one_or_none()
+
+
+async def _message_lang(session: AsyncSession, message: Message) -> str:
+    user = await UserRepo(session).get(message.from_user.id)
+    return user.language_code if user else normalize_lang(message.from_user.language_code)
+
+
+async def _send_diag_prompt(message: Message, config: Config, lang: str):
+    await message.answer(
+        t(lang, "diag.route_prompt"),
+        reply_markup=kb_bottom_menu(config.miniapp_url, lang),  # no participant yet at diag stage
+    )
+    await message.answer(t(lang, "diag.prompt"), reply_markup=kb_start_diag(lang))
+
+
+async def _send_program_after_diag(message: Message, lang: str, diag: DiagResult):
+    await message.answer(
+        _program_overview_text(lang, diag),
+        parse_mode="Markdown",
+        reply_markup=kb_program_overview(
+            has_diag=True,
+            recommended_tariff_id=_recommended_tariff(diag.level_key)["id"],
+            lang=lang,
+        ),
+    )
+
+
+async def _send_program_overview(message: Message, lang: str):
+    await message.answer(
+        _program_overview_text(lang),
+        parse_mode="Markdown",
+        reply_markup=kb_program_overview(has_diag=False, lang=lang),
+    )
+
+
+def _program_overview_text(lang: str, diag: DiagResult | None = None) -> str:
+    texts = _program_texts()
+    data = texts["ru"]
+    diag_block = ""
+    if diag:
+        recommended = _program_tariff_name("ru", _recommended_tariff(diag.level_key)["id"])
+        diag_block = data["diag"].format(level=diag.level_key, pct=diag.pct, recommended=recommended)
+    return data["body"].format(diag_block=diag_block)
+
+
+def _program_tariff_name(lang: str, tariff_id: str) -> str:
+    names = {
+        "vakt": "🌱 ВАКТ",
+        "s1_full": "📗 IQ Barakah · Сезон 1",
+        "s3_full": "🏆 IQ Barakah · 3 сезона",
+        "jamaat": "👥 Джамаат",
+        "leader": "👑 Лидер Уммы",
+    }
+    return names.get(tariff_id, TARIFFS[0]["name"])
+
+
+def _program_texts() -> dict[str, dict[str, str]]:
+    return {
+        "ru": {
+            "diag": (
+                "🎯 *Твой результат:* уровень {level} · {pct}%\n"
+                "🌿 *Рекомендуемый старт:* {recommended}\n\n"
+                "━━━━━━━━━━━━━━━━\n"
+            ),
+            "body": (
+                "📚 *Программа IQ Barakah*\n\n"
+                "{diag_block}"
+                "Курс для тех, кто устал бегать по кругу.\n\n"
+                "Планируете, но всё равно нет результата и смысла?\n"
+                "IQ Barakah помогает соединить:\n"
+                "✅ Ваше сердце (покой, намерение)\n"
+                "✅ Разум (фокус, ясность)\n"
+                "✅ Поведение (привычки и дела)\n\n"
+                "Курс поможет сделать так, чтобы работа, семья и духовная жизнь не мешали, а поддерживали друг друга.\n\n"
+                "━━━━━━━━━━━━━━━━\n"
+                "🌱 *ВАКТ · Тайм-менеджмент мусульманина* · 6 недель · 1 500 ₽\n\n"
+                "B1 🌿 Ният (намерение) — тайный разговор\n"
+                "B2 🏁 Фаджр — якорь дня\n"
+                "B3 🕊 Тауба (покаяние) — чистый лист\n"
+                "B4 💪 Сабр (терпение) — держи курс\n"
+                "B5 📿 Зикр — Аллах в каждом деле\n"
+                "B6 🏆 Итог — твоя система\n\n"
+                "━━━━━━━━━━━━━━━━\n"
+                "📗 *Сезон 1 · Основание · Кто ты есть* — 8 недель\n\n"
+                "C1.1 🌿 Тайный разговор\n"
+                "C1.2 🏠 Возвращение домой\n"
+                "C1.3 ✨ Священное пространство\n"
+                "C1.4 ⏱ Время как свидетель\n"
+                "C1.5 📱 Кто твой Господь?\n"
+                "C1.6 🖊 Нулевой километр\n"
+                "C1.7 💪 Ты — не мозг в банке\n"
+                "C1.8 🌿 Генеральная уборка души\n\n"
+                "━━━━━━━━━━━━━━━━\n"
+                "📘 *Сезон 2 · Строительство · Как ты живёшь* — 8 недель\n\n"
+                "C2.1 🧠 Как шайтан взламывает мозг\n"
+                "C2.2 🏛 Строительство крепости\n"
+                "C2.3 🔥 Сжигание кораблей\n"
+                "C2.4 ⚖️ Что тяжелее всего на весах?\n"
+                "C2.5 🧳 Дай плату пока не высох пот\n"
+                "C2.6 📖 Самый длинный аят\n"
+                "C2.7 🤝 Партнёрство с Аллахом\n"
+                "C2.8 🌍 Синдром Атланта\n\n"
+                "━━━━━━━━━━━━━━━━\n"
+                "📙 *Сезон 3 · Наследие · Зачем ты живёшь* — 8 недель\n\n"
+                "C3.1 👣 У подножия их ног\n"
+                "C3.2 🏠 Оставь войну за порогом\n"
+                "C3.3 🧡 Зеркальные нейроны\n"
+                "C3.4 🌹 Кузнец и парфюмер\n"
+                "C3.5 👑 Король без короны\n"
+                "C3.6 🏞 Река и болото\n"
+                "C3.7 📊 Открытый счёт\n"
+                "C3.8 🏛 Точка невозврата\n\n"
+                "━━━━━━━━━━━━━━━━\n"
+                "Курс рассчитан на 30 недель. Каждый блок даёт конкретный результат и плавно ведёт на следующий уровень.\n\n"
+                "🗓 *Понедельник 9:00* — урок недели в боте\n"
+                "📞 *Пятница 14:00* — живой созвон с основателем IQ Barakah\n"
+                "🌙 *Ежедневно* — азкар + мухасаба\n\n"
+                "🌿 _20% с каждой оплаты → благотворительность_"
+            ),
+        },
+    }
+
+
+def _recommended_tariff(level_key: str) -> dict:
+    tariff_id = "vakt"
+    if level_key == "Б":
+        tariff_id = "s1_full"
+    elif level_key in {"В", "Г"}:
+        tariff_id = "s3_full"
+    return next((tariff for tariff in TARIFFS if tariff["id"] == tariff_id), TARIFFS[0])
+
+
+def _md_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("*", "\\*").replace("_", "\\_").replace("`", "\\`")
+
+
+def _occupation_key(text: str) -> str | None:
+    text = text.lower()
+    if "💼" in text or "предприним" in text:
+        return "entrepreneur"
+    if "👔" in text or "сотруд" in text or "наём" in text or "наем" in text:
+        return "employee"
+    if "🎓" in text or "студ" in text:
+        return "student"
+    if "🧑‍💻" in text or "самозан" in text or "фриланс" in text:
+        return "freelance"
+    if "🏠" in text or "другое" in text:
+        return "other"
+    return None
+
+
+def _source_key(text: str) -> str | None:
+    text = text.lower()
+    if "📱" in text or "соц" in text:
+        return "social"
+    if "🔍" in text or "интернет" in text:
+        return "internet"
+    if "telegram" in text or "телеграм" in text:
+        return "telegram"
+    if "👥" in text or "знаком" in text:
+        return "word_of_mouth"
+    if "youtube" in text or "reels" in text:
+        return "video"
+    if "📍" in text or "другое" in text:
+        return "other"
+    return None
